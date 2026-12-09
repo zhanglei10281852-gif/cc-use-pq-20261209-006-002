@@ -9,6 +9,11 @@ export function captureTrial(specimenName, planInput, options = {}) {
   const captureId = captureKey(options.captureId ?? randomBytes(16).toString('hex'));
   const pageSize = safeInteger(options.pageSize ?? 64, 1, LIMITS.pageRecords, 'page size');
   const clock = options.clock ?? process.hrtime.bigint;
+  const resets = options.resets ?? [];
+  for (const reset of resets) {
+    safeInteger(reset.afterCycle, 0, plan.samples.length - 2, 'reset cycle');
+  }
+  const resetAfter = new Set(resets.map(reset => reset.afterCycle));
   const binary = specimen(specimenName);
   const artifact = inspectWasm(binary);
   const byLabel = new Map(artifact.sites.map(site => [site.label, site]));
@@ -31,8 +36,9 @@ export function captureTrial(specimenName, planInput, options = {}) {
     const site = byLabel.get(label);
     enforce(site && cycle >= 0, 'laboratory probe did not match the executing specimen');
     enforce(sequence < LIMITS.captureRecords, 'capture exceeds record limit');
-    const tick = clock();
-    enforce(typeof tick === 'bigint' && tick >= lastTick, 'laboratory clock is not monotonic');
+    const tick = clock(cycle);
+    enforce(typeof tick === 'bigint' && tick >= lastTick,
+      'laboratory clock is not monotonic within its clock segment');
     lastTick = tick;
     records.push({ sequence: ++sequence, cycle, offset: site.offset, value, tick });
     if (records.length === pageSize) {
@@ -41,7 +47,7 @@ export function captureTrial(specimenName, planInput, options = {}) {
   }
 
   // Only the two built-in specimens are instantiated. Archive registration is an offline operation.
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(binary), { strain: { probe } });
+  let instance = new WebAssembly.Instance(new WebAssembly.Module(binary), { strain: { probe } });
   for (const sample of plan.samples) {
     cycle = sample.cycle;
     const result = instance.exports.evaluate(sample.raw, sample.valid, state);
@@ -50,10 +56,28 @@ export function captureTrial(specimenName, planInput, options = {}) {
       state = result;
     }
     sampleResults.push({ key: sample.key, result, retainedState: state });
+    if (resetAfter.has(cycle)) {
+      // A thermal reset restarts the board clock from a low scale and drops volatile state.
+      if (records.length > 0) {
+        flush();
+      }
+      lastTick = 0n;
+      state = plan.initial;
+      instance = new WebAssembly.Instance(new WebAssembly.Module(binary), { strain: { probe } });
+    }
   }
   if (records.length > 0) {
     flush();
   }
 
-  return { captureId, digest: artifact.digest, binary, plan, lastSequence: sequence, pages, sampleResults };
+  return {
+    captureId,
+    digest: artifact.digest,
+    binary,
+    plan,
+    lastSequence: sequence,
+    pages,
+    sampleResults,
+    resets: resets.map(reset => ({ ...reset })),
+  };
 }

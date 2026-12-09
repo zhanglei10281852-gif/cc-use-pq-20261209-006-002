@@ -1,6 +1,8 @@
 import { inspectWasm } from '../artifact/catalog.js';
+import { validateProbeOrdering } from '../analysis/timing.js';
 import { LIMITS, buildKey, captureKey, enforce, parsePlan, safeInteger, sha256 } from '../contracts.js';
 import { findMissingRanges } from '../analysis/reconstruct.js';
+import { decodeBenchPacket } from './bench.js';
 import { decodePage } from './page.js';
 
 function duplicateMatches(old, event) {
@@ -8,7 +10,7 @@ function duplicateMatches(old, event) {
     old.value === event.value && old.tick === event.tick;
 }
 
-function parseDescriptors(pages, end) {
+function parsePacketDescriptors(pages, end) {
   enforce(Array.isArray(pages) && pages.length <= LIMITS.capturePages, 'invalid evidence page list');
   let previous = 0;
   return pages.map(page => {
@@ -24,8 +26,25 @@ function parseDescriptors(pages, end) {
   });
 }
 
+function parseBenchDescriptors(packets) {
+  const list = packets ?? [];
+  enforce(Array.isArray(list) && list.length <= LIMITS.benchPackets, 'invalid bench packet list');
+  let previous = 0;
+  return list.map(packet => {
+    enforce(packet && typeof packet === 'object', 'invalid bench packet descriptor');
+    const number = safeInteger(packet.number, 1, LIMITS.benchPackets, 'bench packet number');
+    const first = safeInteger(packet.first, 1, LIMITS.benchEntries, 'first bench entry sequence');
+    const last = safeInteger(packet.last, first, LIMITS.benchEntries, 'last bench entry sequence');
+    enforce(last - first < LIMITS.benchPacketRecords, 'declared bench packet range is oversized');
+    enforce(number > previous, 'bench descriptors are repeated or out of order');
+    previous = number;
+    return { number, digest: buildKey(packet.digest), first, last };
+  });
+}
+
 export function parseDescriptor(descriptor) {
-  enforce(descriptor?.schema === 'strain-evidence-1', 'unknown evidence descriptor');
+  enforce(descriptor?.schema === 'strain-evidence-1' || descriptor?.schema === 'strain-evidence-2',
+    'unknown evidence descriptor');
   const captureId = captureKey(descriptor.captureId);
   const build = buildKey(descriptor.build);
   const lastSequence = descriptor.lastSequence === null
@@ -36,7 +55,8 @@ export function parseDescriptor(descriptor) {
     build,
     plan: parsePlan(descriptor.plan),
     lastSequence,
-    pages: parseDescriptors(descriptor.pages, lastSequence),
+    pages: parsePacketDescriptors(descriptor.pages, lastSequence),
+    benchPackets: parseBenchDescriptors(descriptor.benchPackets),
   };
 }
 
@@ -56,7 +76,7 @@ function readPage(rawPage, descriptor, entry, sites) {
   return page;
 }
 
-export function replayRawEvidence(input, binary, rawPage) {
+export function replayRawEvidence(input, binary, rawPage, rawBenchPacket) {
   const descriptor = parseDescriptor(input);
   const artifact = inspectWasm(binary);
   enforce(artifact.digest === descriptor.build, 'Wasm bytes do not match the descriptor build');
@@ -78,13 +98,12 @@ export function replayRawEvidence(input, binary, rawPage) {
     }
   }
 
+  const bench = replayBench(descriptor, rawBenchPacket);
+  const resets = bench.filter(entry => entry.kind === 'reset')
+    .sort((a, b) => (a.benchTime === b.benchTime ? 0 : a.benchTime < b.benchTime ? -1 : 1));
+
   const events = Array.from(bySequence.values()).sort((a, b) => a.sequence - b.sequence);
-  let previous;
-  for (const event of events) {
-    enforce(!previous || (previous.cycle <= event.cycle && previous.tick <= event.tick),
-      'raw evidence goes backwards across pages at sequence ' + event.sequence);
-    previous = event;
-  }
+  validateProbeOrdering(events, resets);
 
   const capture = {
     id: descriptor.captureId,
@@ -97,13 +116,49 @@ export function replayRawEvidence(input, binary, rawPage) {
     capture,
     artifact,
     events,
+    bench,
     duplicates,
     pages: descriptor.pages.length,
+    benchPackets: descriptor.benchPackets.length,
     gaps: findMissingRanges(events, descriptor.lastSequence),
   };
 }
 
-export function auditProjection(replayed, indexed) {
+function replayBench(descriptor, rawBenchPacket) {
+  const bench = [];
+  if (descriptor.schema === 'strain-evidence-1') {
+    enforce(descriptor.benchPackets.length === 0, 'legacy descriptor cannot reference bench packets');
+    return bench;
+  }
+  enforce(typeof rawBenchPacket === 'function', 'bench packet reader is required for this evidence descriptor');
+  const bySequence = new Map();
+  for (const entry of descriptor.benchPackets) {
+    const packet = decodeBenchPacket(rawBenchPacket(entry.number));
+    enforce(packet.captureId === descriptor.captureId && packet.digest === descriptor.build,
+      'raw bench packet has a different capture or build');
+    enforce(packet.packetNo === entry.number && packet.sha === entry.digest,
+      'raw bench packet number or digest does not match its descriptor');
+    enforce(packet.entries[0].sequence === entry.first && packet.entries.at(-1).sequence === entry.last,
+      'raw bench packet sequence bounds do not match its descriptor');
+    for (const record of packet.entries) {
+      const previous = bySequence.get(record.sequence);
+      if (previous) {
+        enforce(previous.kind === record.kind && previous.benchTime === record.benchTime &&
+          previous.cycle === (record.cycle ?? null) &&
+          (previous.tick === undefined ? record.tick === undefined : previous.tick === record.tick) &&
+          (previous.error === undefined ? record.error === undefined : previous.error === record.error),
+          'raw bench packets disagree at entry sequence ' + record.sequence);
+        previous.sources.push(entry.number);
+      } else {
+        bySequence.set(record.sequence, { ...record, sources: [entry.number] });
+      }
+    }
+  }
+  bench.push(...Array.from(bySequence.values()).sort((a, b) => a.sequence - b.sequence));
+  return bench;
+}
+
+export function auditProjection(replayed, indexed, benchIndexed) {
   enforce(replayed.events.length === indexed.length, 'archive index has a different probe count');
   for (const [index, event] of replayed.events.entries()) {
     const stored = indexed[index];
@@ -111,11 +166,23 @@ export function auditProjection(replayed, indexed) {
       'archive index disagrees with raw evidence at sequence ' + event.sequence);
     enforce(event.sources.includes(stored.pageNo), 'archive index points to the wrong source page at ' + event.sequence);
   }
+  if (benchIndexed !== undefined) {
+    enforce(replayed.bench.length === benchIndexed.length,
+      'archive index has a different bench entry count');
+    for (const [index, entry] of replayed.bench.entries()) {
+      const stored = benchIndexed[index];
+      enforce(stored.sequence === entry.sequence && stored.kind === entry.kind &&
+        BigInt(stored.benchTime) === entry.benchTime,
+        'archive index disagrees with raw bench evidence at entry sequence ' + entry.sequence);
+    }
+  }
   return {
     captureId: replayed.capture.id,
     status: replayed.capture.status,
     build: replayed.capture.digest,
     pages: replayed.pages,
+    benchPackets: replayed.benchPackets,
+    benchEntries: replayed.bench.length,
     records: indexed.length,
     repeatedRecords: replayed.duplicates,
     gaps: replayed.gaps,

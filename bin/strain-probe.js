@@ -5,10 +5,12 @@ import { reconstruct } from '../src/analysis/reconstruct.js';
 import { inspectWasm } from '../src/artifact/catalog.js';
 import { verifyHandoff, writeHandoff } from '../src/capture/handoff.js';
 import { EvidenceLedger } from '../src/capture/ledger.js';
+import { maxBenchPacketBytes } from '../src/capture/bench.js';
 import { maxPageBytes } from '../src/capture/page.js';
 import { LIMITS, enforce } from '../src/contracts.js';
 import { captureTrial } from '../src/lab/capture.js';
 import { runDemo } from '../src/lab/demo.js';
+import { runJointAcceptance } from '../src/lab/joint-acceptance.js';
 import { stressTrial } from '../src/lab/evaluate-stress.js';
 import { readBounded, readJson } from '../src/files.js';
 import { writeBundle } from '../src/lab/files.js';
@@ -48,6 +50,51 @@ const commands = {
   ingest: {
     args: 'ARCHIVE PAGE',
     run: (db, path) => withLedger(db, true, ledger => ledger.ingest(readBounded(path, maxPageBytes))),
+  },
+  bench: {
+    args: 'ARCHIVE BENCH_PACKET',
+    run: (db, path) => withLedger(db, true, ledger =>
+      ledger.ingestBench(readBounded(path, maxBenchPacketBytes))),
+  },
+  'bench-evidence': {
+    args: 'ARCHIVE CAPTURE_ID BENCH_ENTRY_SEQUENCE',
+    run: (db, id, sequence) => withLedger(db, false, ledger =>
+      ledger.benchEvidence(id, asNumber(sequence))),
+  },
+  packet: {
+    args: 'ARCHIVE CAPTURE_ID BENCH_PACKET_NUMBER OUTPUT',
+    run: (db, id, packetNo, output) => withLedger(db, false, ledger => {
+      const bytes = ledger.rawBenchPacket(id, asNumber(packetNo));
+      writeFileSync(output, bytes, { flag: 'wx' });
+      return { bytes: bytes.length, output };
+    }),
+  },
+  review: {
+    args: 'ARCHIVE CAPTURE_ID [BENCH_TIME]',
+    run: (db, id, benchTime) => withLedger(db, true, ledger => {
+      const opened = ledger.beginReview(id);
+      const verdict = {
+        generatedAt: new Date().toISOString(),
+        overall: opened.report.overall,
+        counts: opened.report.counts,
+        gaps: opened.report.gaps,
+        timing: opened.report.timing,
+        samples: opened.report.samples.map(sample => ({
+          key: sample.key,
+          cycle: sample.cycle,
+          status: sample.status,
+          stateLink: sample.stateLink,
+          decision: sample.decision ?? null,
+          result: sample.result ?? null,
+          latency: sample.latency ?? null,
+        })),
+      };
+      return ledger.recordReview(id, opened.basisDigest, verdict, benchTime);
+    }),
+  },
+  reviews: {
+    args: 'ARCHIVE CAPTURE_ID',
+    run: (db, id) => withLedger(db, false, ledger => ledger.listReviews(id)),
   },
   seal: {
     args: 'ARCHIVE CAPTURE_ID LAST_SEQUENCE',
@@ -90,6 +137,10 @@ const commands = {
     args: 'SAMPLE_COUNT',
     run: size => stressTrial(asNumber(size)),
   },
+  'joint-acceptance': {
+    args: '',
+    run: () => runJointAcceptance(),
+  },
   demo: {
     args: '',
     run: runDemo,
@@ -112,8 +163,9 @@ if (command === '--help' || (command === undefined && args.length === 0)) {
   try {
     enforce(Object.hasOwn(commands, command), 'unknown command ' + command);
     const entry = commands[command];
-    const length = entry.args ? entry.args.split(' ').length : 0;
-    enforce(args.length === length, 'expected ' + command + ' ' + entry.args);
+    const length = entry.args ? entry.args.split(' ').filter(token => !token.startsWith('[')).length : 0;
+    const maximum = entry.args ? entry.args.split(' ').length : 0;
+    enforce(args.length >= length && args.length <= maximum, 'expected ' + command + ' ' + entry.args);
     print(entry.run(...args));
   } catch (error) {
     console.error(error.message);

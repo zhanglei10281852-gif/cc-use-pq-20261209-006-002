@@ -3,4 +3,5 @@ node_modules/
 *.sqlite-shm
 *.sqlite-wal
 *.spg
+*.sbn
 lab-output/
